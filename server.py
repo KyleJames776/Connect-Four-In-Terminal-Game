@@ -5,18 +5,22 @@ import json
 import struct
 import sys
 
+GRACE_PERIOD_SECONDS = 60
+
 # --- Framing Utilities ---
 def send_msg(sock, msg_dict):
-    """Packs a JSON dict with a 4-byte length prefix (!I)."""
+    """Packs a JSON dict with a 4-byte Big-Endian length prefix (!I)."""
+    if sock is None:
+        return
     try:
         payload = json.dumps(msg_dict).encode('utf-8')
         header = struct.pack('!I', len(payload))
         sock.sendall(header + payload)
-    except Exception as e:
+    except (ConnectionResetError, BrokenPipeError, OSError) as e:
         print(f"[ERROR] Failed to send message: {e}")
 
 def recv_exact(sock, n):
-    """Reads exactly n bytes from the socket."""
+    """Reads exactly n bytes from the socket. Returns None on EOF."""
     buf = bytearray()
     while len(buf) < n:
         chunk = sock.recv(n - len(buf))
@@ -37,11 +41,16 @@ def recv_msg(sock):
     return json.loads(payload.decode('utf-8'))
 
 
-# --- Game Engine (Shared State) ---
+# --- Shared Game State ---
 game_lock = threading.Lock()
 board = [[" " for _ in range(7)] for _ in range(6)]
-clients = []  # Stores tuples: (client_socket, player_role, address)
+scores = {"X": 0, "O": 0}
 active_turn = "X"
+game_started = False
+game_over = False
+
+# Maps player_id -> {"sock": socket, "role": "X"/"O", "status": "CONNECTED"/"TEMPORARILY_DISCONNECTED", "addr": addr}
+players = {}
 
 def apply_gravity(col, role):
     """Drops the piece to the lowest available row. Returns True if successful."""
@@ -53,128 +62,214 @@ def apply_gravity(col, role):
 
 def check_win(piece):
     """Checks the board for a 4-in-a-row alignment."""
-    # Horizontal
     for c in range(4):
         for r in range(6):
             if board[r][c] == piece and board[r][c+1] == piece and board[r][c+2] == piece and board[r][c+3] == piece:
                 return True
-    # Vertical
     for c in range(7):
         for r in range(3):
             if board[r][c] == piece and board[r+1][c] == piece and board[r+2][c] == piece and board[r+3][c] == piece:
                 return True
-    # Positive Diagonal
     for c in range(4):
         for r in range(3):
             if board[r][c] == piece and board[r+1][c+1] == piece and board[r+2][c+2] == piece and board[r+3][c+3] == piece:
                 return True
-    # Negative Diagonal
     for c in range(4):
         for r in range(3, 6):
             if board[r][c] == piece and board[r-1][c+1] == piece and board[r-2][c+2] == piece and board[r-3][c+3] == piece:
                 return True
     return False
 
-def broadcast(msg):
-    """Pushes a message to both clients synchronously."""
-    for client_sock, _, _ in clients:
-        send_msg(client_sock, msg)
+def broadcast(msg, exclude_id=None):
+    """Sends a message to all currently connected players."""
+    for pid, pdata in players.items():
+        if pid != exclude_id and pdata["status"] == "CONNECTED" and pdata["sock"]:
+            send_msg(pdata["sock"], msg)
 
+def check_grace_timeout(player_id):
+    """Forfeits the match if the disconnected player did not return within the grace period."""
+    global game_over
+    with game_lock:
+        if game_over:
+            return
+        pdata = players.get(player_id)
+        if pdata and pdata["status"] == "TEMPORARILY_DISCONNECTED":
+            print(f"[TIMEOUT] Grace period expired for {player_id} (Player {pdata['role']}). Ending match.")
+            game_over = True
+            winner = "O" if pdata["role"] == "X" else "X"
+            broadcast({
+                "msg_type": "GAME_OVER",
+                "result": "FORFEIT (Grace period expired)",
+                "winner": winner
+            })
 
-# --- Client Threading ---
-def handle_client(client_sock, role, addr):
-    global active_turn
+def handle_client(client_sock, addr):
+    global active_turn, game_started, game_over
+    player_id = None
+    role = None
+
     
+    try:
+        join_msg = recv_msg(client_sock)
+        if not join_msg or join_msg.get("msg_type") != "JOIN":
+            client_sock.close()
+            return
+        player_id = join_msg["payload"]["player_id"]
+    except (ConnectionResetError, BrokenPipeError, KeyError, OSError):
+        client_sock.close()
+        return
+
+    with game_lock:
+        if game_over:
+            send_msg(client_sock, {"msg_type": "ERROR", "message": "Game has already ended."})
+            client_sock.close()
+            return
+
+       
+        if player_id in players:
+            if players[player_id]["status"] == "TEMPORARILY_DISCONNECTED":
+                players[player_id]["sock"] = client_sock
+                players[player_id]["status"] = "CONNECTED"
+                players[player_id]["addr"] = addr
+                role = players[player_id]["role"]
+                print(f"[RECONNECT] Player '{player_id}' (Player {role}) reconnected from {addr}! Resuming state.")
+
+                send_msg(client_sock, {
+                    "msg_type": "STATE_RESUME",
+                    "role": role,
+                    "board": board,
+                    "scores": scores,
+                    "active_turn": active_turn,
+                    "message": f"Welcome back, {player_id}! Session restored."
+                })
+                broadcast({
+                    "msg_type": "OPPONENT_RECONNECTED",
+                    "message": f"Player '{player_id}' (Player {role}) has reconnected. Match resuming!"
+                }, exclude_id=player_id)
+            else:
+                send_msg(client_sock, {"msg_type": "ERROR", "message": f"Player ID '{player_id}' is already connected."})
+                client_sock.close()
+                return
+
+        elif len(players) < 2:
+            role = "X" if len(players) == 0 else "O"
+            players[player_id] = {
+                "sock": client_sock,
+                "role": role,
+                "status": "CONNECTED",
+                "addr": addr
+            }
+            print(f"[*] Player '{player_id}' assigned Role {role} from {addr}")
+
+            if len(players) == 1:
+                send_msg(client_sock, {"msg_type": "LOBBY_WAIT", "message": "Waiting for Player 2 to join..."})
+            elif len(players) == 2:
+                game_started = True
+                for pid, pdata in players.items():
+                    send_msg(pdata["sock"], {
+                        "msg_type": "GAME_START",
+                        "role": pdata["role"],
+                        "starting_turn": active_turn
+                    })
+                broadcast({
+                    "msg_type": "STATE_UPDATE",
+                    "board": board,
+                    "scores": scores,
+                    "active_turn": active_turn
+                })
+        else:
+            send_msg(client_sock, {"msg_type": "ERROR", "message": "Game room is full."})
+            client_sock.close()
+            return
+
+
     while True:
         try:
             msg = recv_msg(client_sock)
             if not msg:
-                break  # Clean EOF disconnection
-            
+                break  # Clean EOF
+
             if msg.get("msg_type") == "MOVE":
                 with game_lock:
+                    if game_over:
+                        break
                     if active_turn != role:
                         send_msg(client_sock, {"msg_type": "ERROR", "message": "Not your turn!"})
                         continue
-                    
+
                     try:
                         col = int(msg["payload"]["col"])
                     except (ValueError, KeyError):
-                        send_msg(client_sock, {"msg_type": "ERROR", "message": "Malformed coordinates."})
+                        send_msg(client_sock, {"msg_type": "ERROR", "message": "Invalid column format."})
                         continue
 
                     if col < 0 or col > 6:
-                        send_msg(client_sock, {"msg_type": "ERROR", "message": "Invalid column (0-6)."})
+                        send_msg(client_sock, {"msg_type": "ERROR", "message": "Column must be 0-6."})
                         continue
-                        
+
                     if not apply_gravity(col, role):
                         send_msg(client_sock, {"msg_type": "ERROR", "message": "Column is full."})
                         continue
-                    
-                    # Check if this move won the game
-                    if check_win(role):
-                        update = {"msg_type": "STATE_UPDATE", "board": board, "active_turn": None}
-                        broadcast(update)
-                        broadcast({"msg_type": "GAME_OVER", "result": "WIN", "winner": role})
-                        break # Exit loop, game is over
-                    
-                    # Otherwise, swap turn and broadcast
-                    active_turn = "O" if role == "X" else "X"
-                    update = {"msg_type": "STATE_UPDATE", "board": board, "active_turn": active_turn}
-                    broadcast(update)
-                    
-        except (ConnectionResetError, BrokenPipeError):
-            break  # Abrupt link drop
 
-    # Teardown & Forfeit Notification
-    print(f"[!] Client {role} ({addr}) disconnected.")
+                    scores[role] += 1  # Track pieces played / move score
+
+                    if check_win(role):
+                        game_over = True
+                        broadcast({
+                            "msg_type": "STATE_UPDATE",
+                            "board": board,
+                            "scores": scores,
+                            "active_turn": None
+                        })
+                        broadcast({"msg_type": "GAME_OVER", "result": "WIN", "winner": role})
+                        break
+
+                    active_turn = "O" if role == "X" else "X"
+                    broadcast({
+                        "msg_type": "STATE_UPDATE",
+                        "board": board,
+                        "scores": scores,
+                        "active_turn": active_turn
+                    })
+
+        except (ConnectionResetError, BrokenPipeError, OSError):
+            break
+
+
     with game_lock:
-        if client_sock in [c[0] for c in clients]:
-            clients[:] = [c for c in clients if c[0] != client_sock]
-            if len(clients) == 1:
-                broadcast({"msg_type": "GAME_OVER", "result": "FORFEIT", "winner": "Opponent disconnected"})
+        if not game_over and player_id in players and players[player_id]["sock"] == client_sock:
+            players[player_id]["status"] = "TEMPORARILY_DISCONNECTED"
+            players[player_id]["sock"] = None
+            print(f"[!] Player '{player_id}' (Player {role}) disconnected abruptly.")
+            print(f"[*] Preserving game state in memory for {GRACE_PERIOD_SECONDS}s grace period...")
+
+            broadcast({
+                "msg_type": "OPPONENT_DISCONNECTED",
+                "message": f"Player '{player_id}' (Player {role}) disconnected. Holding game state for {GRACE_PERIOD_SECONDS}s..."
+            }, exclude_id=player_id)
+
+            timer = threading.Timer(GRACE_PERIOD_SECONDS, check_grace_timeout, args=(player_id,))
+            timer.daemon = True
+            timer.start()
+
     client_sock.close()
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Connect 4 Game Server")
+    parser = argparse.ArgumentParser(description="Connect 4 Game Server (Stateful)")
     parser.add_argument('-p', type=int, required=True, help="Listening port")
     args = parser.parse_args()
 
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind(('0.0.0.0', args.p))
-    server.listen(2)
+    server.listen(5)
     print(f"[*] Server listening on 0.0.0.0:{args.p}")
 
-    roles = ["X", "O"]
-    
-    while len(clients) < 2:
-        client_sock, addr = server.accept()
-        role = roles[len(clients)]
-        clients.append((client_sock, role, addr))
-        print(f"[*] Player {role} connected from {addr}")
-        
-        if len(clients) == 1:
-            send_msg(client_sock, {"msg_type": "LOBBY_WAIT", "message": "Waiting for Player 2 to join..."})
-        elif len(clients) == 2:
-            # Send targeted GAME_START to tell each client their specific role
-            for sock, r, a in clients:
-                send_msg(sock, {"msg_type": "GAME_START", "role": r, "starting_turn": "X"})
-            
-            
-            broadcast({
-                "msg_type": "STATE_UPDATE", 
-                "board": board, 
-                "active_turn": active_turn
-            })
-         
-            
-            for sock, r, a in clients:
-                threading.Thread(target=handle_client, args=(sock, r, a), daemon=True).start()
-    # Keep main thread alive while workers handle sockets
     try:
         while True:
-            pass
+            client_sock, addr = server.accept()
+            threading.Thread(target=handle_client, args=(client_sock, addr), daemon=True).start()
     except KeyboardInterrupt:
         print("\n[*] Shutting down server.")
         sys.exit(0)
