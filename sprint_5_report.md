@@ -1,6 +1,6 @@
 # Sprint 5 Report: Network Impairment Testing, Stateful Reconnection & Final Retrospective
 
-**Author:** Kyle James  
+**By:** Kyle James  
 **Course:** CS 457 – Computer Networks  
 **Project:** Networked Connect 4 (Client-Server)  
 **Date:** December 6, 2026  
